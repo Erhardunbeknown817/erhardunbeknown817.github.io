@@ -30,6 +30,7 @@ paid services.
 - **Interactive placement**: choose the XY, XZ or YZ plane (at any offset), click in the viewport, see a
   preview with coordinates and guide lines, adjust the numbers, then confirm.
 - Orbit helper: computes the circular-orbit velocity around any existing body.
+- **Speed |v| control** in the creation and edit forms: type a speed in m/s or use ×0.5 / ×0.9 / ×1.1 / ×2 / Stop; the velocity is rescaled and keeps its direction.
 - Select, rename, recolour, edit mass/volume/position/velocity (the simulation pauses for edits; resetting the
   trajectory and updating the initial conditions are both optional), duplicate, delete, focus and follow.
 - Initial position and velocity are stored separately from the current state. **RESET** restores the original configuration, including bodies that merged.

@@ -4,7 +4,7 @@ import type { PlacementPlane } from '../rendering/PlacementController';
 import { G } from '../physics/constants';
 import type { Vec3 } from '../physics/vector';
 import { h, icon } from './dom';
-import { numberField, vecField } from './fields';
+import { numberField, speedControl, vecField } from './fields';
 import { formatNumber } from './format';
 
 export interface CreationCallbacks {
@@ -28,6 +28,7 @@ export class CreationPanel {
   private presetSelect: HTMLSelectElement;
   private pos = vecField('Position', 'm', { x: 0, y: 0, z: 0 });
   private vel = vecField('Initial velocity', 'm/s', { x: 0, y: 0, z: 0 });
+  private speedCtl = speedControl(this.vel);
   private mass = numberField('Mass', 'kg', 5.972e24, { positive: true });
   private volume = numberField('Volume', 'm³', 1.08321e21, { positive: true });
   private densityOut: HTMLElement;
@@ -124,6 +125,7 @@ export class CreationPanel {
       ),
       h('section', { class: 'form-section' }, h('h4', {}, 'Initial velocity'),
         this.vel.el,
+        this.speedCtl.el,
         h('details', { class: 'orbit-helper' }, h('summary', {}, 'Orbit helper'),
           h('p', { class: 'hint' }, 'Computes v = √(G(M+m)/r) perpendicular to the separation, in the plane parallel to XY where possible, plus the central body’s own velocity.'),
           h('div', { class: 'row-2' }, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Around'), this.orbitCenter), h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Direction'), this.orbitDir)),
@@ -149,6 +151,16 @@ export class CreationPanel {
     this.isOpen = true;
     this.root.hidden = false;
     this.nameInput.value = `Body ${this.counter}`;
+    // start every new body from clean Earth-like defaults (position is kept for convenience)
+    this.presetSelect.value = '';
+    this.typeSelect.value = 'planet';
+    this.colorInput.value = DEFAULT_COLORS.planet;
+    this.mass.set(5.972e24);
+    this.volume.set(1.08321e21);
+    this.vel.set({ x: 0, y: 0, z: 0 });
+    this.speedCtl.refresh();
+    this.orbitMsg.textContent = '';
+    this.updateDerived();
     this.error.textContent = '';
     this.refreshOrbitTargets();
     this.updatePreview();
@@ -193,6 +205,7 @@ export class CreationPanel {
       z: center.velocity.z + (t.z / tl) * speed,
     };
     this.vel.set(v);
+    this.speedCtl.refresh();
     const period = (2 * Math.PI * dist) / speed;
     this.orbitMsg.textContent = `Relative speed ${formatNumber(speed, 5)} m/s, period ≈ ${formatNumber(period, 4)} s. (Other bodies will perturb this two-body estimate.)`;
   }

@@ -30,7 +30,7 @@ export function formatInput(n: number): string {
   if (!Number.isFinite(n)) return '';
   if (n === 0) return '0';
   const a = Math.abs(n);
-  const p = Number(n.toPrecision(12));
+  const p = Number(n.toPrecision(10));
   if (a >= 1e-4 && a < 1e9) return String(p);
   return p.toExponential().replace('e+', 'e');
 }

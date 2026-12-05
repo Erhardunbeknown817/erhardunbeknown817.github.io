@@ -1,7 +1,7 @@
 import { BODY_TYPES, BODY_TYPE_LABELS, densityOf, radiusFromVolume, type BodyType, type CelestialBody } from '../objects/CelestialBody';
 import type { BodyPatch } from '../physics/Simulation';
 import { clear, h, icon, setText } from './dom';
-import { numberField, readRow, vecField } from './fields';
+import { numberField, readRow, speedControl, vecField } from './fields';
 import { formatNumber } from './format';
 
 export interface PropertiesCallbacks {
@@ -229,6 +229,7 @@ export class PropertiesPanel {
     updDerived();
     const pos = vecField('Position', 'm', b.position);
     const vel = vecField('Velocity', 'm/s', b.velocity);
+    const speedCtl = speedControl(vel);
     const resetTrail = h('input', { type: 'checkbox', checked: true });
     const updateInitial = h('input', { type: 'checkbox', checked: this.ctx.time === 0 && this.ctx.isInitial, disabled: !this.ctx.isInitial });
     const error = h('div', { class: 'form-error', role: 'alert' });
@@ -272,6 +273,7 @@ export class PropertiesPanel {
       derived,
       pos.el,
       vel.el,
+      speedCtl.el,
       h('label', { class: 'check' }, resetTrail, ' Reset trajectory history if position/velocity change'),
       h(
         'label',

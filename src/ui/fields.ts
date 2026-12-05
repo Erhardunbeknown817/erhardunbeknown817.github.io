@@ -71,3 +71,54 @@ export function readRow(label: string): { el: HTMLElement; value: HTMLElement } 
   const value = h('span', { class: 'rv mono' });
   return { el: h('div', { class: 'read-row' }, h('span', { class: 'rl' }, label), value), value };
 }
+
+/**
+ * "Speed |v|" control linked to a velocity field: typing a speed (or pressing a multiplier button)
+ * rescales the velocity vector while keeping its direction; editing the components updates the speed.
+ */
+export function speedControl(vel: VecField): { el: HTMLElement; refresh(): void } {
+  const speed = numberField('Speed |v|', 'm/s', 0);
+  const msg = h('div', { class: 'hint' });
+  const refresh = () => {
+    if (!vel.valid()) return;
+    const v = vel.value();
+    if (document.activeElement !== speed.input) speed.set(Math.hypot(v.x, v.y, v.z));
+  };
+  const setSpeed = (s: number) => {
+    msg.textContent = '';
+    if (!vel.valid()) return void (msg.textContent = 'Fix the velocity components first.');
+    if (!(s >= 0) || !Number.isFinite(s)) return void speed.setError('Enter a speed of 0 or more');
+    const v = vel.value();
+    const cur = Math.hypot(v.x, v.y, v.z);
+    if (cur === 0) {
+      if (s === 0) return;
+      return void (msg.textContent = 'The body is not moving, so there is no direction to keep. Enter X/Y/Z components (or use the orbit helper) to set a direction first.');
+    }
+    const k = s / cur;
+    vel.set({ x: v.x * k, y: v.y * k, z: v.z * k });
+    speed.set(s);
+  };
+  speed.input.addEventListener('change', () => setSpeed(speed.value()));
+  speed.input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      setSpeed(speed.value());
+    }
+  });
+  for (const f of vel.fields) f.input.addEventListener('input', refresh);
+  const mult = (label: string, k: number) =>
+    h('button', { class: 'btn btn-small', type: 'button', title: k === 0 ? 'Set speed to zero' : `Multiply speed by ${k}`, onclick: () => {
+      const v = vel.value();
+      setSpeed(k === 0 ? 0 : Math.hypot(v.x, v.y, v.z) * k);
+      if (k === 0) vel.set({ x: 0, y: 0, z: 0 });
+    } }, label);
+  const el = h(
+    'div',
+    { class: 'speed-control' },
+    speed.el,
+    h('div', { class: 'speed-buttons' }, mult('×0.5', 0.5), mult('×0.9', 0.9), mult('×1.1', 1.1), mult('×2', 2), mult('Stop', 0)),
+    msg,
+  );
+  refresh();
+  return { el, refresh };
+}
