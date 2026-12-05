@@ -1,0 +1,768 @@
+import * as THREE from 'three';
+import { createId } from './objects/BodyFactory';
+import type { BodyDefinition } from './objects/CelestialBody';
+import { COLLISION_MODE_LABELS } from './physics/CollisionSystem';
+import { Simulation } from './physics/Simulation';
+import { computeStatistics } from './physics/Statistics';
+import { BodyRenderer } from './rendering/BodyRenderer';
+import type { ViewPreset } from './rendering/CameraController';
+import { PlacementController } from './rendering/PlacementController';
+import { SceneManager } from './rendering/SceneManager';
+import { TrajectoryRenderer } from './rendering/TrajectoryRenderer';
+import { VectorRenderer, VECTOR_COLORS } from './rendering/VectorRenderer';
+import { DEFAULT_SETTINGS, type Settings } from './settings';
+import { EXAMPLES } from './storage/examples';
+import { SaveManager, ValidationError, type SaveData } from './storage/SaveManager';
+import { restoreSimulation, snapshotSimulation } from './storage/serialize';
+import { CreationPanel } from './ui/CreationPanel';
+import { openHelpDialog, openSettingsDialog } from './ui/dialogs';
+import { h, setText } from './ui/dom';
+import { formatNumber } from './ui/format';
+import { confirmDialog, showDialog, toast } from './ui/Modal';
+import { ObjectPanel } from './ui/ObjectPanel';
+import { PropertiesPanel } from './ui/PropertiesPanel';
+import { StatisticsPanel } from './ui/StatisticsPanel';
+import { Toolbar } from './ui/Toolbar';
+import { TopBar, type MenuItem } from './ui/TopBar';
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+/** Application controller: wires the physics simulation, renderers, UI and storage together. */
+export class App {
+  readonly sim = new Simulation();
+  settings: Settings = { ...DEFAULT_SETTINGS };
+  private scene: SceneManager;
+  private bodyRenderer: BodyRenderer;
+  private trails: TrajectoryRenderer;
+  private vectors: VectorRenderer;
+  private placement: PlacementController;
+  private toolbar: Toolbar;
+  private objectPanel: ObjectPanel;
+  private props: PropertiesPanel;
+  private creation: CreationPanel;
+  private stats: StatisticsPanel;
+  private saves = new SaveManager();
+  private selectedId: string | null = null;
+  private followId: string | null = null;
+  private lagUntil = 0;
+  private lastFrame = performance.now();
+  private uiAccum = 0;
+  private statsAccum = 0;
+  private autosaveAccum = 0;
+  private changed = false;
+  private hud: { grid: HTMLElement; legend: HTMLElement; follow: HTMLElement; mode: HTMLElement };
+  private emptyHint: HTMLElement;
+  private projBtn: HTMLButtonElement;
+
+  constructor() {
+    this.scene = new SceneManager($('viewport'), $('gizmo-anchor'));
+    const s3 = this.scene.scene;
+    this.trails = new TrajectoryRenderer(s3, this.settings.trailMaxPoints);
+    this.bodyRenderer = new BodyRenderer(s3);
+    this.vectors = new VectorRenderer(s3);
+    this.placement = new PlacementController(s3);
+
+    this.sim.onMerge = (e) => {
+      const [a, b] = e.removed;
+      for (const r of e.removed) this.trails.remove(r.id);
+      if (this.selectedId === a.id || this.selectedId === b.id) this.selectedId = e.created.id;
+      if (this.followId === a.id || this.followId === b.id) this.followId = e.created.id;
+      toast(`${a.name} and ${b.name} merged (mass ${formatNumber(e.created.mass, 4)} kg).`, 'info');
+      this.stats.resetReference();
+      this.changed = true;
+    };
+    this.sim.onInstability = () => {
+      toast('Numerical instability detected (non-finite values). The last step was undone and the simulation paused. Reduce the timestep or add softening in Settings.', 'error', 9000);
+    };
+
+    this.toolbar = new Toolbar($('toolbar'), {
+      play: () => this.play(),
+      pause: () => this.pause(),
+      step: () => this.step(),
+      reset: () => this.reset(),
+      clear: () => void this.clearAll(),
+      setSpeed: (m) => {
+        this.settings.speedMultiplier = m;
+        this.changed = true;
+      },
+    });
+    this.objectPanel = new ObjectPanel($('left-content'), {
+      create: () => this.openCreation(),
+      select: (id) => {
+        if (window.matchMedia('(max-width: 820px)').matches) document.body.classList.add('left-collapsed');
+        this.select(id);
+      },
+      focus: (id) => {
+        if (window.matchMedia('(max-width: 820px)').matches) document.body.classList.add('left-collapsed');
+        this.focusBody(id);
+      },
+      toggleTrail: (id) => this.toggleTrail(id),
+    });
+    this.props = new PropertiesPanel($('right-content'), {
+      apply: (id, patch, opts) => {
+        this.pause();
+        try {
+          this.sim.updateBody(id, patch, opts.updateInitial);
+        } catch (e) {
+          return (e as Error).message;
+        }
+        if (opts.resetTrail) this.trails.clear(id);
+        this.stats.resetReference();
+        this.changed = true;
+        toast('Changes applied.', 'success', 1800);
+        return null;
+      },
+      beginEdit: () => {
+        if (this.sim.running) {
+          this.pause();
+          toast('Simulation paused for editing.', 'info', 2000);
+        }
+      },
+      focus: (id) => this.focusBody(id),
+      toggleFollow: (id) => {
+        this.followId = this.followId === id ? null : id;
+        if (this.followId) this.focusBody(id);
+      },
+      duplicate: (id) => this.duplicate(id),
+      remove: (id) => void this.deleteBody(id),
+      toggleTrail: (id) => this.toggleTrail(id),
+      clearTrail: (id) => this.trails.clear(id),
+      close: () => this.select(null),
+    });
+    this.creation = new CreationPanel($('creation-panel'), {
+      create: (def) => this.createBody(def),
+      cancel: () => undefined,
+      setPicking: (active, plane, offset) => {
+        this.placement.picking = active;
+        this.placement.plane = plane;
+        this.placement.offset = offset;
+        this.placement.setHover(null);
+        document.body.classList.toggle('picking', active);
+      },
+      preview: (pos, radius, color) => this.placement.setPreview(pos, radius, color),
+      bodies: () => this.sim.bodies,
+    });
+    this.stats = new StatisticsPanel($('stats-panel'));
+    this.stats.onClose = () => this.setSetting('showStats', false);
+
+    new TopBar(
+      $('topbar'),
+      [
+        { label: 'File', items: () => this.fileMenu() },
+        { label: 'View', items: () => this.viewMenu() },
+        { label: 'Settings', items: () => [], direct: () => void this.openSettings() },
+        { label: 'Help', items: () => [], direct: () => openHelpDialog() },
+      ],
+      [
+        { label: 'Bodies panel', icon: 'list', onClick: () => this.togglePanel('left') },
+        { label: 'Properties panel', icon: 'info', onClick: () => this.togglePanel('right') },
+        { label: 'Statistics', icon: 'stats', onClick: () => this.setSetting('showStats', !this.settings.showStats) },
+      ],
+    );
+
+    // Collapse handles
+    $('left-collapse').addEventListener('click', () => this.togglePanel('left'));
+    $('right-collapse').addEventListener('click', () => this.togglePanel('right'));
+    if (window.matchMedia('(max-width: 820px)').matches) {
+      document.body.classList.add('left-collapsed', 'right-collapsed');
+    }
+
+    // Camera buttons
+    const camBtns = $('camera-buttons');
+    const cb = (label: string, title: string, on: () => void) => h('button', { class: 'cam-btn', type: 'button', title, 'aria-label': title, onclick: on }, label);
+    this.projBtn = cb('Persp', 'Toggle perspective / orthographic projection', () => this.toggleProjection());
+    camBtns.append(
+      cb('Reset', 'Reset view (frame all bodies)', () => this.setView('reset')),
+      cb('Top', 'Top view (look down −Z onto the XY plane)', () => this.setView('top')),
+      cb('Front', 'Front view (look along +Y onto the XZ plane)', () => this.setView('front')),
+      cb('Side', 'Side view (look along −X onto the YZ plane)', () => this.setView('side')),
+      this.projBtn,
+    );
+
+    this.hud = { grid: $('hud-grid'), legend: $('hud-legend'), follow: $('hud-follow'), mode: $('hud-mode') };
+    this.emptyHint = $('empty-hint');
+    this.hud.follow.querySelector('button')!.addEventListener('click', () => {
+      this.followId = null;
+    });
+    $('empty-create').addEventListener('click', () => this.openCreation());
+
+    this.scene.camera.onUserInteract = () => undefined;
+    this.bindPointer();
+    this.bindKeyboard();
+    this.applySettings(this.settings);
+    this.offerRecovery();
+    window.addEventListener('pagehide', () => this.autosave());
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.autosave();
+    });
+    requestAnimationFrame(this.frame);
+  }
+
+  // ---------------------------------------------------------------- controls
+
+  play(): void {
+    if (this.props.isEditing) this.props.cancelEdit();
+    if (this.sim.bodies.length === 0) toast('The universe is empty — create a body first.', 'warning', 2500);
+    this.sim.ensureAccelerations();
+    this.sim.running = true;
+    this.lastFrame = performance.now();
+  }
+
+  pause(): void {
+    this.sim.running = false;
+    this.sim.accumulator = 0;
+    for (const b of this.sim.bodies) b.prevPosition = { ...b.position };
+  }
+
+  step(): void {
+    if (this.props.isEditing) this.props.cancelEdit();
+    this.pause();
+    if (this.sim.step()) this.trails.sample(this.sim.bodies);
+    for (const b of this.sim.bodies) b.prevPosition = { ...b.position };
+    this.changed = true;
+  }
+
+  reset(): void {
+    if (this.props.isEditing) this.props.cancelEdit();
+    this.sim.reset();
+    this.trails.removeAll();
+    if (this.selectedId && !this.sim.getBody(this.selectedId)) this.selectedId = null;
+    if (this.followId && !this.sim.getBody(this.followId)) this.followId = null;
+    this.stats.resetReference();
+    this.changed = true;
+    toast('Reset to initial conditions (t = 0).', 'info', 1800);
+  }
+
+  async clearAll(): Promise<void> {
+    if (this.sim.bodies.length > 0 && !(await confirmDialog('Clear simulation', `Remove all ${this.sim.bodies.length} bodies and their trajectories? This cannot be undone (unless you saved).`, 'Clear', true))) return;
+    this.sim.clear();
+    this.trails.removeAll();
+    this.select(null);
+    this.followId = null;
+    this.stats.resetReference();
+    this.changed = true;
+  }
+
+  // ---------------------------------------------------------------- bodies
+
+  private openCreation(): void {
+    if (this.creation.isOpen) return;
+    if (window.matchMedia('(max-width: 820px)').matches) document.body.classList.add('left-collapsed', 'right-collapsed');
+    this.creation.open();
+  }
+
+  private createBody(def: BodyDefinition): void {
+    this.sim.addBody(def);
+    this.sim.ensureAccelerations();
+    this.select(def.id);
+    this.stats.resetReference();
+    this.changed = true;
+    toast(`Created ${def.name}.`, 'success', 1800);
+    // If the new body is far outside the view, offer to frame it.
+    const p = new THREE.Vector3(def.position.x, def.position.y, def.position.z);
+    const cam = this.scene.camera;
+    if (p.distanceTo(cam.target) > cam.distance * 3) this.frameAll(true);
+  }
+
+  private select(id: string | null): void {
+    this.selectedId = id;
+    if (id && document.body.classList.contains('right-collapsed') && !window.matchMedia('(max-width: 820px)').matches) {
+      document.body.classList.remove('right-collapsed');
+    }
+    this.refreshPanels(true);
+  }
+
+  private focusBody(id: string): void {
+    const b = this.sim.getBody(id);
+    if (!b) return;
+    this.selectedId = id;
+    this.followId = id;
+    const getPos = () => this.bodyRenderer.renderState.get(id)?.position.clone() ?? new THREE.Vector3(b.position.x, b.position.y, b.position.z);
+    const st = this.bodyRenderer.renderState.get(id);
+    const r = Math.max(b.radius, st ? st.displayRadius * 0.6 : 0);
+    this.scene.camera.focus(getPos, r * 10);
+    this.refreshPanels(true);
+  }
+
+  private toggleTrail(id: string): void {
+    const b = this.sim.getBody(id);
+    if (!b) return;
+    b.trailVisible = !b.trailVisible;
+    const d = this.sim.initialConfig.find((x) => x.id === id);
+    if (d) d.trailVisible = b.trailVisible;
+    this.changed = true;
+    this.refreshPanels(true);
+  }
+
+  private duplicate(id: string): void {
+    const b = this.sim.getBody(id);
+    if (!b) return;
+    this.pause();
+    const off = Math.max(b.radius * 6, this.scene.camera.distance * 0.05);
+    const copy = this.sim.duplicateBody(id, createId(), { x: off, y: 0, z: 0 });
+    if (copy) {
+      this.sim.ensureAccelerations();
+      this.select(copy.id);
+      this.stats.resetReference();
+      this.changed = true;
+      toast(`Duplicated as ${copy.name} (offset ${formatNumber(off, 3)} m along +X). Edit it to change its position.`, 'success', 3500);
+    }
+  }
+
+  private async deleteBody(id: string): Promise<void> {
+    const b = this.sim.getBody(id);
+    if (!b) return;
+    if (!(await confirmDialog('Delete body', `Delete ${b.name}? It is also removed from the initial configuration.`, 'Delete', true))) return;
+    this.sim.removeBody(id);
+    this.trails.remove(id);
+    if (this.selectedId === id) this.select(null);
+    if (this.followId === id) this.followId = null;
+    this.stats.resetReference();
+    this.changed = true;
+  }
+
+  // ---------------------------------------------------------------- camera
+
+  private frameAll(animate: boolean): void {
+    const bodies = this.sim.bodies;
+    if (bodies.length === 0) {
+      this.scene.camera.setView('reset', 3e8, new THREE.Vector3(), animate);
+      return;
+    }
+    // centre on the centre of mass, frame the full extent
+    let m = 0;
+    const c = new THREE.Vector3();
+    for (const b of bodies) {
+      c.x += b.mass * b.position.x;
+      c.y += b.mass * b.position.y;
+      c.z += b.mass * b.position.z;
+      m += b.mass;
+    }
+    c.multiplyScalar(1 / m);
+    const r = this.sim.boundingRadius(c);
+    const maxR = Math.max(...bodies.map((b) => b.radius));
+    this.followId = null;
+    this.scene.camera.setView('reset', Math.max(r * 2.6, maxR * 10, 1), c, animate);
+  }
+
+  private setView(view: ViewPreset): void {
+    if (view === 'reset') return this.frameAll(true);
+    const cam = this.scene.camera;
+    cam.setView(view, cam.distance, cam.target.clone(), true);
+  }
+
+  private toggleProjection(): void {
+    const cam = this.scene.camera;
+    cam.setProjection(!cam.isOrtho);
+    setText(this.projBtn, cam.isOrtho ? 'Ortho' : 'Persp');
+    this.projBtn.classList.toggle('active', cam.isOrtho);
+  }
+
+  private togglePanel(which: 'left' | 'right'): void {
+    const cls = `${which}-collapsed`;
+    const mobile = window.matchMedia('(max-width: 820px)').matches;
+    const willOpen = document.body.classList.contains(cls);
+    document.body.classList.toggle(cls);
+    if (mobile && willOpen) document.body.classList.add(which === 'left' ? 'right-collapsed' : 'left-collapsed');
+  }
+
+  // ---------------------------------------------------------------- input
+
+  private bindPointer(): void {
+    const canvas = this.scene.renderer.domElement;
+    let down: { x: number; y: number; t: number; type: string } | null = null;
+    let pointers = 0;
+    let multi = false;
+    let lastTap = { t: 0, x: 0, y: 0 };
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('pointerdown', (e) => {
+      pointers++;
+      if (pointers > 1) multi = true;
+      down = { x: e.clientX, y: e.clientY, t: performance.now(), type: e.pointerType };
+    });
+    const up = (e: PointerEvent) => {
+      pointers = Math.max(0, pointers - 1);
+      const d = down;
+      if (pointers === 0) {
+        const wasMulti = multi;
+        multi = false;
+        down = null;
+        if (!d || wasMulti || e.button > 0) return;
+        const moved = Math.hypot(e.clientX - d.x, e.clientY - d.y);
+        if (moved > (d.type === 'touch' ? 12 : 5) || performance.now() - d.t > 500) return;
+        this.onTap(e.clientX, e.clientY);
+        if (e.pointerType !== 'mouse') {
+          const now = performance.now();
+          if (now - lastTap.t < 350 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30) {
+            this.onDoubleTap(e.clientX, e.clientY);
+            lastTap = { t: 0, x: 0, y: 0 };
+          } else lastTap = { t: now, x: e.clientX, y: e.clientY };
+        }
+      }
+    };
+    canvas.addEventListener('pointerup', up);
+    canvas.addEventListener('pointercancel', () => {
+      pointers = 0;
+      multi = false;
+      down = null;
+    });
+    canvas.addEventListener('dblclick', (e) => this.onDoubleTap(e.clientX, e.clientY));
+    canvas.addEventListener('pointermove', (e) => {
+      if (!this.placement.picking) return;
+      const p = this.placement.intersect(this.scene.ndc(e.clientX, e.clientY), this.scene.camera);
+      this.placement.setHover(p);
+      this.creation.showHover(p);
+    });
+  }
+
+  private onTap(x: number, y: number): void {
+    if (this.placement.picking) {
+      const p = this.placement.intersect(this.scene.ndc(x, y), this.scene.camera);
+      if (p) this.creation.setPickedPosition(p);
+      else toast('That point is not on the plane — rotate the camera so the plane is visible.', 'warning');
+      return;
+    }
+    const id = this.bodyRenderer.pick(this.scene.raycaster(x, y));
+    if (this.props.isEditing && id !== this.selectedId) this.props.cancelEdit();
+    this.select(id);
+  }
+
+  private onDoubleTap(x: number, y: number): void {
+    if (this.placement.picking) return;
+    const id = this.bodyRenderer.pick(this.scene.raycaster(x, y));
+    if (id) this.focusBody(id);
+  }
+
+  private bindKeyboard(): void {
+    document.addEventListener('keydown', (e) => {
+      const t = e.target as HTMLElement;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+      if (document.querySelector('.dialog-backdrop')) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      switch (e.key) {
+        case ' ':
+          e.preventDefault();
+          if (this.sim.running) this.pause();
+          else this.play();
+          break;
+        case '.':
+          this.step();
+          break;
+        case 'r':
+        case 'R':
+          this.reset();
+          break;
+        case 'n':
+        case 'N':
+          this.openCreation();
+          break;
+        case 'f':
+        case 'F':
+          if (this.selectedId) this.focusBody(this.selectedId);
+          break;
+        case 'Delete':
+        case 'Backspace':
+          if (this.selectedId) void this.deleteBody(this.selectedId);
+          break;
+        case 'Escape':
+          if (this.creation.picking) this.creation.stopPicking();
+          else if (this.creation.isOpen) this.creation.close(true);
+          else this.select(null);
+          break;
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- settings & menus
+
+  private setSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
+    this.applySettings({ ...this.settings, [key]: value });
+  }
+
+  private applySettings(s: Settings): void {
+    const prev = this.settings;
+    this.settings = s;
+    this.sim.setParams({ dt: s.timestep, softening: s.softening, collisionMode: s.collisionMode, restitution: s.restitution });
+    this.trails.setMaxPoints(s.trailMaxPoints);
+    if (prev.lowQuality !== s.lowQuality || s === prev) {
+      this.scene.setLowQuality(s.lowQuality);
+      this.bodyRenderer.setLowQuality(s.lowQuality);
+    }
+    this.scene.setGridVisible(s.showGrid);
+    this.scene.setAxesVisible(s.showAxes);
+    $('stats-panel').hidden = !s.showStats;
+    this.toolbar.setSpeedDisplay(s.speedMultiplier);
+    if (prev.collisionMode !== s.collisionMode || prev.timestep !== s.timestep || prev.softening !== s.softening) this.stats.resetReference();
+    this.changed = true;
+  }
+
+  private async openSettings(): Promise<void> {
+    const s = await openSettingsDialog(this.settings);
+    if (s) {
+      this.applySettings(s);
+      toast(`Settings applied (Δt = ${formatNumber(s.timestep)} s, collisions: ${COLLISION_MODE_LABELS[s.collisionMode]}).`, 'success', 2500);
+    }
+  }
+
+  private fileMenu(): MenuItem[] {
+    const items: MenuItem[] = [
+      { label: 'New simulation', action: () => void this.newSimulation() },
+      { separator: true, label: '' },
+      { label: 'Save to browser…', action: () => void this.saveToBrowser() },
+      { label: 'Load from browser…', action: () => void this.loadFromBrowser() },
+      { label: 'Recover last session', action: () => this.recover() },
+      { separator: true, label: '' },
+      { label: 'Export JSON file', action: () => this.exportJSON() },
+      { label: 'Import JSON file…', action: () => void this.importJSON() },
+      { separator: true, label: '' },
+      { label: 'Examples', heading: true },
+    ];
+    for (const ex of EXAMPLES) items.push({ label: ex.name, action: () => void this.loadExample(ex.name) });
+    return items;
+  }
+
+  private viewMenu(): MenuItem[] {
+    const toggle = (label: string, key: keyof Settings): MenuItem => ({
+      label,
+      checked: () => this.settings[key] as boolean,
+      action: () => this.setSetting(key, !this.settings[key] as never),
+    });
+    const body = document.body.classList;
+    return [
+      toggle('Grid', 'showGrid'),
+      toggle('Axes', 'showAxes'),
+      toggle('Trajectories', 'showTrajectories'),
+      toggle('Velocity vectors', 'showVelocity'),
+      toggle('Acceleration vectors', 'showAcceleration'),
+      toggle('Gravitational force vectors', 'showForce'),
+      toggle('Object labels', 'showLabels'),
+      { separator: true, label: '' },
+      { label: 'Reset view', action: () => this.setView('reset') },
+      { label: 'Top view', action: () => this.setView('top') },
+      { label: 'Front view', action: () => this.setView('front') },
+      { label: 'Side view', action: () => this.setView('side') },
+      { label: 'Orthographic projection', checked: () => this.scene.camera.isOrtho, action: () => this.toggleProjection() },
+      { separator: true, label: '' },
+      { label: 'Bodies panel', checked: () => !body.contains('left-collapsed'), action: () => this.togglePanel('left') },
+      { label: 'Properties panel', checked: () => !body.contains('right-collapsed'), action: () => this.togglePanel('right') },
+      toggle('Statistics panel', 'showStats'),
+      { separator: true, label: '' },
+      { label: 'Clear all trajectories', action: () => this.trails.clearAll() },
+      toggle('Reduced visual quality', 'lowQuality'),
+    ];
+  }
+
+  // ---------------------------------------------------------------- saving & loading
+
+  private snapshot(name = 'ORBIT simulation'): SaveData {
+    return snapshotSimulation(this.sim, this.settings, name);
+  }
+
+  private load(data: SaveData, message: string): void {
+    if (this.props.isEditing) this.props.cancelEdit();
+    if (this.creation.isOpen) this.creation.close(true);
+    restoreSimulation(this.sim, data);
+    this.trails.removeAll();
+    this.selectedId = null;
+    this.followId = null;
+    this.applySettings(data.settings);
+    this.stats.resetReference();
+    this.frameAll(false);
+    this.refreshPanels(true);
+    toast(message, 'success', 2500);
+  }
+
+  private async newSimulation(): Promise<void> {
+    if (this.sim.bodies.length > 0 && !(await confirmDialog('New simulation', 'Discard the current simulation and start with an empty universe?', 'Start new', true))) return;
+    this.sim.clear();
+    this.trails.removeAll();
+    this.select(null);
+    this.followId = null;
+    this.applySettings({ ...DEFAULT_SETTINGS, showStats: this.settings.showStats });
+    this.frameAll(true);
+  }
+
+  private exportJSON(): void {
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    this.saves.exportFile(this.snapshot(), `orbit-${stamp}.json`);
+    toast('Exported simulation as JSON.', 'success', 2000);
+  }
+
+  private async importJSON(): Promise<void> {
+    try {
+      const data = await this.saves.importFile();
+      this.load(data, `Imported "${data.name}" (${data.simulation.bodies.length} bodies).`);
+    } catch (e) {
+      const msg = e instanceof ValidationError ? `Invalid ORBIT file — ${e.message}` : (e as Error).message;
+      toast(msg, 'error', 7000);
+    }
+  }
+
+  private async saveToBrowser(): Promise<void> {
+    if (!this.saves.available) return void toast('Browser storage is not available.', 'error');
+    const input = h('input', { class: 'input', type: 'text', maxlength: '60', value: `Simulation ${new Date().toLocaleString()}`, 'aria-label': 'Save name' });
+    const existing = this.saves.listSlots();
+    const content = h('div', {}, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Name'), input), existing.length ? h('p', { class: 'hint' }, `Saving with an existing name overwrites it. Existing: ${existing.map((s) => s.name).join(', ')}`) : null);
+    const r = await showDialog('Save simulation to this browser', content, [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', onClick: () => input.value.trim() !== '' }]);
+    if (r !== 1) return;
+    try {
+      this.saves.saveSlot(input.value.trim(), this.snapshot(input.value.trim()));
+      toast(`Saved "${input.value.trim()}".`, 'success');
+    } catch (e) {
+      toast((e as Error).message, 'error', 6000);
+    }
+  }
+
+  private async loadFromBrowser(): Promise<void> {
+    const slots = this.saves.listSlots();
+    if (slots.length === 0) return void toast('No saved simulations in this browser yet. Use File → Save to browser.', 'info', 3500);
+    let chosen: string | null = null;
+    const list = h('ul', { class: 'slot-list' });
+    const render = () => {
+      list.replaceChildren();
+      for (const s of this.saves.listSlots()) {
+        list.append(
+          h(
+            'li',
+            {},
+            h('div', {}, h('strong', {}, s.name), h('div', { class: 'hint' }, `${s.bodyCount} bodies · ${new Date(s.savedAt).toLocaleString()}`)),
+            h('button', { class: 'btn btn-small btn-primary', type: 'button', onclick: () => { chosen = s.name; (document.querySelector('.dialog-backdrop .dialog-footer .btn') as HTMLButtonElement)?.click(); } }, 'Load'),
+            h('button', { class: 'btn btn-small btn-danger-ghost', type: 'button', onclick: () => { this.saves.deleteSlot(s.name); render(); } }, 'Delete'),
+          ),
+        );
+      }
+    };
+    render();
+    await showDialog('Load simulation from this browser', list, [{ label: 'Close' }]);
+    if (chosen) {
+      try {
+        const d = this.saves.loadSlot(chosen);
+        this.load(d, `Loaded "${chosen}".`);
+      } catch (e) {
+        toast((e as Error).message, 'error', 6000);
+      }
+    }
+  }
+
+  private async loadExample(name: string): Promise<void> {
+    const ex = EXAMPLES.find((e) => e.name === name);
+    if (!ex) return;
+    if (this.sim.bodies.length > 0 && !(await confirmDialog('Load example', `Replace the current simulation with “${ex.name}”? ${ex.description}`, 'Load example'))) return;
+    this.load(ex.build(), `Loaded example “${ex.name}”. Press PLAY to start.`);
+  }
+
+  private autosave(): void {
+    if (this.sim.bodies.length === 0 && this.sim.initialConfig.length === 0) return;
+    this.saves.writeAutosave(this.snapshot('Autosave'));
+  }
+
+  private offerRecovery(): void {
+    const data = this.saves.readAutosave();
+    if (data && data.simulation.bodies.length > 0) {
+      toast(`A previous session (${data.simulation.bodies.length} bodies) can be recovered.`, 'info', 15000, { label: 'Recover', onClick: () => this.load(data, 'Previous session recovered.') });
+    }
+  }
+
+  private recover(): void {
+    const data = this.saves.readAutosave();
+    if (!data) return void toast('No autosaved session found.', 'info');
+    this.load(data, 'Previous session recovered.');
+  }
+
+  // ---------------------------------------------------------------- frame loop
+
+  private refreshPanels(force = false): void {
+    const sel = this.selectedId ? this.sim.getBody(this.selectedId) ?? null : null;
+    if (this.selectedId && !sel) this.selectedId = null;
+    this.objectPanel.setBodies(this.sim.bodies, this.selectedId);
+    this.props.show(sel, {
+      following: this.followId !== null && this.followId === this.selectedId,
+      isInitial: sel ? this.sim.isInitialBody(sel.id) : true,
+      time: this.sim.time,
+      trailPoints: sel ? this.trails.pointCount(sel.id) : 0,
+    });
+    if (force) this.uiAccum = 0;
+  }
+
+  private updateHud(): void {
+    const cell = this.scene.grid.cellSize;
+    setText(this.hud.grid, this.settings.showGrid ? `Grid cell ${formatNumber(cell, 2)} m` : '');
+    setText(this.hud.mode, this.scene.camera.isOrtho ? 'Orthographic' : 'Perspective');
+    const f = this.followId ? this.sim.getBody(this.followId) : null;
+    this.hud.follow.hidden = !f;
+    if (f) setText(this.hud.follow.querySelector('span')!, `Following ${f.name}`);
+    const legend = this.vectors.legend;
+    const names = { velocity: ['Velocity', 'm/s'], acceleration: ['Acceleration', 'm/s²'], force: ['Force', 'N'] } as const;
+    const sig = legend.map((l) => `${l.kind}${formatNumber(l.perMetre, 3)}${formatNumber(l.maxMagnitude, 3)}`).join('|');
+    if (this.hud.legend.dataset.sig !== sig) {
+      this.hud.legend.dataset.sig = sig;
+      this.hud.legend.replaceChildren(
+        ...legend.map((l) => {
+          const sw = h('i', { class: 'legend-swatch' });
+          sw.style.background = `#${VECTOR_COLORS[l.kind].toString(16).padStart(6, '0')}`;
+          return h('div', { class: 'legend-row' }, sw, `${names[l.kind][0]}: 1 m of arrow = ${formatNumber(l.perMetre, 3)} ${names[l.kind][1]} (max ${formatNumber(l.maxMagnitude, 3)} ${names[l.kind][1]})`);
+        }),
+      );
+    }
+  }
+
+  private frame = (now: number): void => {
+    const realDt = Math.min(Math.max((now - this.lastFrame) / 1000, 0), 0.25);
+    this.lastFrame = now;
+    const sim = this.sim;
+    const s = this.settings;
+
+    if (sim.running) {
+      const res = sim.advance(realDt * s.timeRate * s.speedMultiplier, 14, () => this.trails.sample(sim.bodies));
+      if (res.lagging) this.lagUntil = now + 1000;
+      if (res.steps > 0) this.changed = true;
+    }
+
+    const cam = this.scene.camera;
+    const vh = this.scene.height;
+    this.bodyRenderer.sync(sim.bodies);
+    this.bodyRenderer.update(sim.bodies, sim.interpolationAlpha, cam, vh, s.minBodyPixels, s.showLabels, this.selectedId);
+    const followState = this.followId ? this.bodyRenderer.renderState.get(this.followId) : undefined;
+    if (this.followId && !followState) this.followId = null;
+    cam.follow(followState ? followState.position : null);
+    cam.update(realDt);
+    this.trails.update(sim.bodies, this.bodyRenderer.renderState, s.showTrajectories);
+    this.vectors.update(sim.bodies, this.bodyRenderer.renderState, s, cam.distance);
+    this.placement.update(cam, vh, s.minBodyPixels);
+    this.scene.render();
+
+    this.uiAccum -= realDt;
+    if (this.uiAccum <= 0) {
+      this.uiAccum = 0.1;
+      this.toolbar.update({
+        running: sim.running,
+        time: sim.time,
+        speed: s.speedMultiplier,
+        timeRate: s.timeRate,
+        dt: sim.params.dt,
+        bodyCount: sim.bodies.length,
+        lagging: now < this.lagUntil,
+        stepCount: sim.stepCount,
+      });
+      this.refreshPanels();
+      this.updateHud();
+      this.emptyHint.hidden = sim.bodies.length > 0 || this.creation.isOpen;
+      document.body.classList.toggle('sim-running', sim.running);
+    }
+    if (s.showStats) {
+      this.statsAccum -= realDt;
+      if (this.statsAccum <= 0) {
+        this.statsAccum = 0.25;
+        sim.ensureAccelerations();
+        this.stats.update(computeStatistics(sim.bodies, sim.params.G, sim.params.softening), sim.params.dt);
+      }
+    }
+    this.autosaveAccum += realDt;
+    if (this.autosaveAccum > 3 && this.changed) {
+      this.autosaveAccum = 0;
+      this.changed = false;
+      this.autosave();
+    }
+    requestAnimationFrame(this.frame);
+  };
+}

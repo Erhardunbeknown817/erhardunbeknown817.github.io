@@ -1,0 +1,72 @@
+import type { CollisionMode } from './physics/CollisionSystem';
+
+export type VectorScaleMode = 'auto' | 'fixed';
+
+export interface Settings {
+  // physics
+  timestep: number; // s
+  softening: number; // m
+  collisionMode: CollisionMode;
+  restitution: number;
+  // time
+  /** Simulated seconds per real second at 1x speed. */
+  timeRate: number;
+  speedMultiplier: number;
+  // visualization
+  showGrid: boolean;
+  showAxes: boolean;
+  showTrajectories: boolean;
+  showVelocity: boolean;
+  showAcceleration: boolean;
+  showForce: boolean;
+  showLabels: boolean;
+  trailMaxPoints: number;
+  /** Bodies smaller than this many pixels are drawn enlarged (display only; physics uses real radii). */
+  minBodyPixels: number;
+  vectorScaleMode: VectorScaleMode;
+  /** Auto mode: longest arrow length as a fraction of the camera distance. */
+  vectorAutoScale: number;
+  /** Fixed mode: arrow length (m) per unit of magnitude. */
+  velocityScale: number; // m per (m/s) = s
+  accelerationScale: number; // m per (m/s^2) = s^2
+  forceScale: number; // m per N
+  lowQuality: boolean;
+  showStats: boolean;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  timestep: 600,
+  softening: 0,
+  collisionMode: 'merge',
+  restitution: 0.8,
+  timeRate: 86400,
+  speedMultiplier: 1,
+  showGrid: true,
+  showAxes: true,
+  showTrajectories: true,
+  showVelocity: false,
+  showAcceleration: false,
+  showForce: false,
+  showLabels: true,
+  trailMaxPoints: 5000,
+  minBodyPixels: 6,
+  vectorScaleMode: 'auto',
+  vectorAutoScale: 0.2,
+  velocityScale: 1e4,
+  accelerationScale: 1e10,
+  forceScale: 1e-14,
+  lowQuality: false,
+  showStats: false,
+};
+
+export const SPEED_PRESETS = [0.1, 0.5, 1, 2, 5, 10];
+
+export const TIME_RATE_PRESETS: { label: string; value: number }[] = [
+  { label: '1 second / s (real time)', value: 1 },
+  { label: '1 minute / s', value: 60 },
+  { label: '1 hour / s', value: 3600 },
+  { label: '1 day / s', value: 86400 },
+  { label: '1 week / s', value: 604800 },
+  { label: '30 days / s', value: 2592000 },
+  { label: '1 year / s', value: 31557600 },
+];

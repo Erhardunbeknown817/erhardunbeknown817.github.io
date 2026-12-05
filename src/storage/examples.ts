@@ -1,0 +1,165 @@
+import { Simulation } from '../physics/Simulation';
+import { G } from '../physics/constants';
+import { DEFAULT_SETTINGS, type Settings } from '../settings';
+import type { BodyDefinition } from '../objects/CelestialBody';
+import type { SaveData } from './SaveManager';
+import { snapshotSimulation } from './serialize';
+
+const AU = 1.495978707e11;
+const SUN = { mass: 1.989e30, volume: 1.412e27 };
+
+let k = 0;
+const id = () => `ex${(++k).toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+
+function body(name: string, type: BodyDefinition['type'], color: string, mass: number, volume: number, p: [number, number, number], v: [number, number, number]): BodyDefinition {
+  return { id: id(), name, type, color, mass, volume, position: { x: p[0], y: p[1], z: p[2] }, velocity: { x: v[0], y: v[1], z: v[2] }, trailVisible: true };
+}
+
+/** Shifts velocities so total momentum is zero (keeps the system from drifting off-screen). */
+function zeroMomentum(defs: BodyDefinition[]): BodyDefinition[] {
+  const M = defs.reduce((s, d) => s + d.mass, 0);
+  const p = defs.reduce((s, d) => ({ x: s.x + d.mass * d.velocity.x, y: s.y + d.mass * d.velocity.y, z: s.z + d.mass * d.velocity.z }), { x: 0, y: 0, z: 0 });
+  return defs.map((d) => ({ ...d, velocity: { x: d.velocity.x - p.x / M, y: d.velocity.y - p.y / M, z: d.velocity.z - p.z / M } }));
+}
+
+function build(name: string, defs: BodyDefinition[], settings: Partial<Settings>): SaveData {
+  const s = { ...DEFAULT_SETTINGS, showTrajectories: true, ...settings };
+  const sim = new Simulation({ dt: s.timestep, softening: s.softening, collisionMode: s.collisionMode, restitution: s.restitution });
+  for (const d of defs) sim.addBody(d);
+  return snapshotSimulation(sim, s, name);
+}
+
+export interface Example {
+  name: string;
+  description: string;
+  build: () => SaveData;
+}
+
+const vc = (M: number, r: number) => Math.sqrt((G * M) / r);
+
+export const EXAMPLES: Example[] = [
+  {
+    name: 'Sun, Earth and Moon',
+    description: 'Real masses and distances. The Moon orbits the Earth while both orbit the Sun.',
+    build: () =>
+      build(
+        'Sun, Earth and Moon',
+        zeroMomentum([
+          body('Sun', 'star', '#ffd27a', SUN.mass, SUN.volume, [0, 0, 0], [0, 0, 0]),
+          body('Earth', 'planet', '#4f8fe6', 5.972e24, 1.08321e21, [AU, 0, 0], [0, 29780, 0]),
+          body('Moon', 'moon', '#c8c8c8', 7.342e22, 2.1958e19, [AU + 3.844e8, 0, 0], [0, 29780 + 1022, 0]),
+        ]),
+        { timestep: 600, timeRate: 86400 * 4, collisionMode: 'merge' },
+      ),
+  },
+  {
+    name: 'Inner solar system',
+    description: 'Sun with Mercury, Venus, Earth and Mars on (approximately) their real orbits, including small inclinations.',
+    build: () => {
+      const planets: [string, string, number, number, number, number][] = [
+        ['Mercury', '#a8a29e', 3.301e23, 6.083e19, 0.387, 7.0],
+        ['Venus', '#e8c27a', 4.867e24, 9.2843e20, 0.723, 3.4],
+        ['Earth', '#4f8fe6', 5.972e24, 1.08321e21, 1.0, 0],
+        ['Mars', '#d0603a', 6.417e23, 1.6318e20, 1.524, 1.85],
+      ];
+      const defs = [body('Sun', 'star', '#ffd27a', SUN.mass, SUN.volume, [0, 0, 0], [0, 0, 0])];
+      planets.forEach(([n, c, m, vol, a, incDeg], i) => {
+        const r = a * AU;
+        const ang = i * 1.7;
+        const inc = (incDeg * Math.PI) / 180;
+        const v = vc(SUN.mass, r);
+        defs.push(body(n, 'planet', c, m, vol, [r * Math.cos(ang), r * Math.sin(ang), 0], [-v * Math.sin(ang) * Math.cos(inc), v * Math.cos(ang) * Math.cos(inc), v * Math.sin(inc)]));
+      });
+      return build('Inner solar system', zeroMomentum(defs), { timestep: 1800, timeRate: 86400 * 8 });
+    },
+  },
+  {
+    name: 'Binary star with planet',
+    description: 'Two stars orbit their common centre of mass; a planet orbits both (circumbinary orbit).',
+    build: () => {
+      const m1 = SUN.mass;
+      const m2 = 0.6 * SUN.mass;
+      const a = 0.25 * AU;
+      const M = m1 + m2;
+      const v = vc(M, a);
+      const r1 = (a * m2) / M;
+      const r2 = (a * m1) / M;
+      const rp = 1.6 * AU;
+      const vp = vc(M, rp);
+      return build(
+        'Binary star with planet',
+        zeroMomentum([
+          body('Star A', 'star', '#ffd27a', m1, SUN.volume, [-r1, 0, 0], [0, (-v * m2) / M, 0]),
+          body('Star B', 'star', '#ff9b6b', m2, 0.5 * SUN.volume, [r2, 0, 0], [0, (v * m1) / M, 0]),
+          body('Circumbinary planet', 'planet', '#7fd1ff', 5.972e24, 1.08321e21, [rp, 0, 0], [0, vp, 0]),
+        ]),
+        { timestep: 900, timeRate: 86400 * 4 },
+      );
+    },
+  },
+  {
+    name: 'Figure-eight three-body orbit',
+    description: 'The Chenciner–Montgomery periodic solution: three equal stars chase each other along a figure eight.',
+    build: () => {
+      const M = 1e30;
+      const L = 1e10;
+      const V = Math.sqrt((G * M) / L);
+      const x1 = [0.97000436, -0.24308753];
+      const v3 = [-0.93240737, -0.86473146];
+      const c = ['#ffd27a', '#7fd1ff', '#ff8a8a'];
+      return build(
+        'Figure-eight three-body orbit',
+        [
+          body('Star 1', 'star', c[0], M, 4e26, [x1[0] * L, x1[1] * L, 0], [(-v3[0] / 2) * V, (-v3[1] / 2) * V, 0]),
+          body('Star 2', 'star', c[1], M, 4e26, [-x1[0] * L, -x1[1] * L, 0], [(-v3[0] / 2) * V, (-v3[1] / 2) * V, 0]),
+          body('Star 3', 'star', c[2], M, 4e26, [0, 0, 0], [v3[0] * V, v3[1] * V, 0]),
+        ],
+        { timestep: 60, timeRate: 86400, collisionMode: 'pass' },
+      );
+    },
+  },
+  {
+    name: 'Inclined orbits',
+    description: 'Three planets around a star with 0°, 30° and 60° inclinations: their orbits leave the XY plane.',
+    build: () => {
+      const defs = [body('Star', 'star', '#ffd27a', SUN.mass, SUN.volume, [0, 0, 0], [0, 0, 0])];
+      const cols = ['#4f8fe6', '#4ade80', '#f472b6'];
+      [0, 30, 60].forEach((deg, i) => {
+        const r = (0.6 + 0.4 * i) * AU;
+        const v = vc(SUN.mass, r);
+        const inc = (deg * Math.PI) / 180;
+        defs.push(body(`Planet ${deg}°`, 'planet', cols[i], 5.972e24, 1.08321e21, [r, 0, 0], [0, v * Math.cos(inc), v * Math.sin(inc)]));
+      });
+      return build('Inclined orbits', zeroMomentum(defs), { timestep: 1800, timeRate: 86400 * 8 });
+    },
+  },
+  {
+    name: '100-body disc (performance)',
+    description: 'A heavy central star with 99 small bodies on circular orbits in a thick disc, for performance testing.',
+    build: () => {
+      let seed = 12345;
+      const rnd = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+      const defs = [body('Central star', 'star', '#ffd27a', SUN.mass, SUN.volume, [0, 0, 0], [0, 0, 0])];
+      for (let i = 0; i < 99; i++) {
+        const r = (0.3 + 2.2 * rnd()) * AU;
+        const th = rnd() * Math.PI * 2;
+        const z = (rnd() - 0.5) * 0.05 * r;
+        const v = vc(SUN.mass, Math.hypot(r, z));
+        const hue = Math.floor(180 + rnd() * 160) % 360;
+        const color = hslToHex(hue, 70, 65);
+        defs.push(body(`Body ${i + 1}`, 'planet', color, 1e23 + rnd() * 5e24, 1e20 + rnd() * 1e21, [r * Math.cos(th), r * Math.sin(th), z], [-v * Math.sin(th), v * Math.cos(th), (rnd() - 0.5) * 0.02 * v]));
+      }
+      return build('100-body disc', zeroMomentum(defs), { timestep: 3600, timeRate: 86400 * 8, trailMaxPoints: 1500, showLabels: false });
+    },
+  },
+];
+
+function hslToHex(h: number, s: number, l: number): string {
+  s /= 100;
+  l /= 100;
+  const k2 = (n: number) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n: number) => l - a * Math.max(-1, Math.min(k2(n) - 3, Math.min(9 - k2(n), 1)));
+  const hex = (x: number) => Math.round(x * 255).toString(16).padStart(2, '0');
+  return `#${hex(f(0))}${hex(f(8))}${hex(f(4))}`;
+}

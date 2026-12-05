@@ -1,0 +1,309 @@
+import { CelestialBody, type BodyDefinition, type BodyType, radiusFromVolume } from '../objects/CelestialBody';
+import { cloneDefinition } from '../objects/BodyFactory';
+import { G as G_CONST } from './constants';
+import { computeAccelerations } from './GravityEngine';
+import { velocityVerletStep } from './Integrator';
+import { CollisionSystem, type CollisionMode, type MergeEvent } from './CollisionSystem';
+import { cloneVec, isFiniteVec, type Vec3 } from './vector';
+
+export interface SimulationParams {
+  /** Gravitational constant (m^3 kg^-1 s^-2). Fixed to CODATA value by default. */
+  G: number;
+  /** Fixed physics timestep (s). */
+  dt: number;
+  /** Gravitational softening length (m). */
+  softening: number;
+  collisionMode: CollisionMode;
+  /** Coefficient of restitution for bounce mode (0..1). */
+  restitution: number;
+}
+
+export const DEFAULT_PARAMS: SimulationParams = {
+  G: G_CONST,
+  dt: 600,
+  softening: 0,
+  collisionMode: 'merge',
+  restitution: 0.8,
+};
+
+export interface AdvanceResult {
+  steps: number;
+  /** True if the CPU budget ran out and simulated time advanced slower than requested. */
+  lagging: boolean;
+  /** True if a non-finite value was produced; the offending step was undone and the simulation paused. */
+  unstable: boolean;
+}
+
+export interface BodyPatch {
+  name?: string;
+  type?: BodyType;
+  color?: string;
+  mass?: number;
+  volume?: number;
+  position?: Vec3;
+  velocity?: Vec3;
+  trailVisible?: boolean;
+}
+
+/**
+ * The N-body simulation: owns the bodies, the initial configuration (used by RESET), simulated time
+ * and the fixed-timestep accumulator. Completely independent of rendering.
+ */
+export class Simulation {
+  bodies: CelestialBody[] = [];
+  /** The configuration RESET restores (definitions with initial positions/velocities). */
+  initialConfig: BodyDefinition[] = [];
+  time = 0;
+  stepCount = 0;
+  running = false;
+  accumulator = 0;
+  params: SimulationParams;
+
+  onMerge: ((e: MergeEvent) => void) | null = null;
+  onInstability: (() => void) | null = null;
+
+  private collisions = new CollisionSystem();
+  private accDirty = true;
+  private backup = new Float64Array(0);
+
+  constructor(params: Partial<SimulationParams> = {}) {
+    this.params = { ...DEFAULT_PARAMS, ...params };
+  }
+
+  setParams(p: Partial<SimulationParams>): void {
+    if (p.dt !== undefined && !(p.dt > 0 && Number.isFinite(p.dt))) throw new Error('Timestep must be positive.');
+    if (p.softening !== undefined && !(p.softening >= 0 && Number.isFinite(p.softening)))
+      throw new Error('Softening must be zero or positive.');
+    if (p.restitution !== undefined && !(p.restitution >= 0 && p.restitution <= 1))
+      throw new Error('Restitution must be between 0 and 1.');
+    const softChanged = p.softening !== undefined && p.softening !== this.params.softening;
+    this.params = { ...this.params, ...p };
+    if (softChanged || p.G !== undefined) this.accDirty = true;
+    if (p.collisionMode !== undefined) this.collisions.reset();
+  }
+
+  getBody(id: string): CelestialBody | undefined {
+    return this.bodies.find((b) => b.id === id);
+  }
+
+  isInitialBody(id: string): boolean {
+    return this.initialConfig.some((d) => d.id === id);
+  }
+
+  /** Adds a body. Its current state also becomes its initial condition (restored by RESET). */
+  addBody(def: BodyDefinition): CelestialBody {
+    if (this.bodies.some((b) => b.id === def.id)) throw new Error(`Duplicate body id ${def.id}`);
+    const body = new CelestialBody(def);
+    this.bodies.push(body);
+    this.initialConfig.push(cloneDefinition(def));
+    this.accDirty = true;
+    return body;
+  }
+
+  removeBody(id: string): boolean {
+    const before = this.bodies.length;
+    this.bodies = this.bodies.filter((b) => b.id !== id);
+    this.initialConfig = this.initialConfig.filter((d) => d.id !== id);
+    this.accDirty = true;
+    return this.bodies.length !== before;
+  }
+
+  /**
+   * Edits a body. Identity and physical properties are also applied to its initial definition.
+   * Position/velocity changes are applied to the initial conditions only if `updateInitial` is true.
+   */
+  updateBody(id: string, patch: BodyPatch, updateInitial: boolean): void {
+    const body = this.getBody(id);
+    if (!body) throw new Error(`No body ${id}`);
+    if (patch.mass !== undefined && !(patch.mass > 0 && Number.isFinite(patch.mass))) throw new Error('Mass must be positive.');
+    if (patch.volume !== undefined && !(patch.volume > 0 && Number.isFinite(patch.volume)))
+      throw new Error('Volume must be positive.');
+    if (patch.position && !isFiniteVec(patch.position)) throw new Error('Invalid position.');
+    if (patch.velocity && !isFiniteVec(patch.velocity)) throw new Error('Invalid velocity.');
+    const init = this.initialConfig.find((d) => d.id === id);
+    if (patch.name !== undefined) body.name = patch.name;
+    if (patch.type !== undefined) body.type = patch.type;
+    if (patch.color !== undefined) body.color = patch.color;
+    if (patch.trailVisible !== undefined) body.trailVisible = patch.trailVisible;
+    if (patch.mass !== undefined) body.mass = patch.mass;
+    if (patch.volume !== undefined) body.setVolume(patch.volume);
+    if (patch.position) {
+      body.position = cloneVec(patch.position);
+      body.prevPosition = cloneVec(patch.position);
+    }
+    if (patch.velocity) body.velocity = cloneVec(patch.velocity);
+    if (init) {
+      if (patch.name !== undefined) init.name = patch.name;
+      if (patch.type !== undefined) init.type = patch.type;
+      if (patch.color !== undefined) init.color = patch.color;
+      if (patch.trailVisible !== undefined) init.trailVisible = patch.trailVisible;
+      if (patch.mass !== undefined) init.mass = patch.mass;
+      if (patch.volume !== undefined) init.volume = patch.volume;
+    }
+    if (updateInitial) {
+      if (patch.position) {
+        body.initialPosition = cloneVec(patch.position);
+        if (init) init.position = cloneVec(patch.position);
+      }
+      if (patch.velocity) {
+        body.initialVelocity = cloneVec(patch.velocity);
+        if (init) init.velocity = cloneVec(patch.velocity);
+      }
+    }
+    this.accDirty = true;
+  }
+
+  /** RESET: restores the initial configuration and sets simulated time to zero. */
+  reset(): void {
+    this.bodies = this.initialConfig.map((d) => new CelestialBody(cloneDefinition(d)));
+    this.time = 0;
+    this.stepCount = 0;
+    this.accumulator = 0;
+    this.running = false;
+    this.collisions.reset();
+    this.accDirty = true;
+    this.ensureAccelerations();
+  }
+
+  /** CLEAR: removes every body. */
+  clear(): void {
+    this.bodies = [];
+    this.initialConfig = [];
+    this.time = 0;
+    this.stepCount = 0;
+    this.accumulator = 0;
+    this.running = false;
+    this.collisions.reset();
+    this.accDirty = true;
+  }
+
+  markDirty(): void {
+    this.accDirty = true;
+  }
+
+  /** Makes sure every body's acceleration matches the current positions. */
+  ensureAccelerations(): void {
+    if (!this.accDirty) return;
+    computeAccelerations(this.bodies, this.params.G, this.params.softening);
+    this.accDirty = false;
+  }
+
+  /**
+   * Advances the simulation by exactly one physics timestep (Velocity Verlet), then handles collisions.
+   * Returns false if the step produced non-finite values (the step is undone in that case).
+   */
+  step(): boolean {
+    const { dt, G, softening } = this.params;
+    const bodies = this.bodies;
+    if (bodies.length === 0) {
+      this.time += dt;
+      this.stepCount++;
+      return true;
+    }
+    this.ensureAccelerations();
+    const n = bodies.length;
+    if (this.backup.length < n * 9) this.backup = new Float64Array(n * 9);
+    const bk = this.backup;
+    for (let i = 0; i < n; i++) {
+      const b = bodies[i];
+      const k = i * 9;
+      bk[k] = b.position.x; bk[k + 1] = b.position.y; bk[k + 2] = b.position.z;
+      bk[k + 3] = b.velocity.x; bk[k + 4] = b.velocity.y; bk[k + 5] = b.velocity.z;
+      bk[k + 6] = b.acceleration.x; bk[k + 7] = b.acceleration.y; bk[k + 8] = b.acceleration.z;
+    }
+    velocityVerletStep(bodies, dt, (bs) => computeAccelerations(bs, G, softening));
+
+    let finite = true;
+    for (let i = 0; i < n && finite; i++) {
+      const b = bodies[i];
+      finite = isFiniteVec(b.position) && isFiniteVec(b.velocity) && isFiniteVec(b.acceleration);
+    }
+    if (!finite) {
+      for (let i = 0; i < n; i++) {
+        const b = bodies[i];
+        const k = i * 9;
+        b.position.x = bk[k]; b.position.y = bk[k + 1]; b.position.z = bk[k + 2];
+        b.velocity.x = bk[k + 3]; b.velocity.y = bk[k + 4]; b.velocity.z = bk[k + 5];
+        b.acceleration.x = bk[k + 6]; b.acceleration.y = bk[k + 7]; b.acceleration.z = bk[k + 8];
+        b.prevPosition = cloneVec(b.position);
+      }
+      this.running = false;
+      this.accumulator = 0;
+      this.onInstability?.();
+      return false;
+    }
+
+    this.time += dt;
+    this.stepCount++;
+
+    const res = this.collisions.process(this.bodies, this.params.collisionMode, this.params.restitution);
+    if (res.merges.length > 0) {
+      this.bodies = res.bodies;
+      for (const m of res.merges) this.onMerge?.(m);
+    }
+    if (res.changed) {
+      this.accDirty = true;
+      this.ensureAccelerations();
+    }
+    return true;
+  }
+
+  /**
+   * Fixed-timestep driver. Adds `simSeconds` of requested simulated time to the accumulator and
+   * performs as many whole `dt` steps as fit, so results do not depend on the rendering frame rate.
+   * If the CPU budget (ms) is exhausted, the remaining backlog is dropped: simulated time then runs
+   * slower than requested, but every step that is taken is still a full, accurate step.
+   */
+  advance(simSeconds: number, budgetMs = Infinity, onStep?: () => void): AdvanceResult {
+    const result: AdvanceResult = { steps: 0, lagging: false, unstable: false };
+    const dt = this.params.dt;
+    if (!(simSeconds > 0)) return result;
+    this.accumulator += simSeconds;
+    const threshold = dt * (1 - 1e-9);
+    const start = budgetMs === Infinity ? 0 : performance.now();
+    while (this.accumulator >= threshold) {
+      if (budgetMs !== Infinity && performance.now() - start > budgetMs) {
+        result.lagging = true;
+        this.accumulator = this.accumulator % dt;
+        break;
+      }
+      if (!this.step()) {
+        result.unstable = true;
+        return result;
+      }
+      this.accumulator -= dt;
+      result.steps++;
+      onStep?.();
+    }
+    if (this.accumulator < 0) this.accumulator = 0;
+    return result;
+  }
+
+  /** Fraction (0..1) of a step stored in the accumulator, used to interpolate rendering between states. */
+  get interpolationAlpha(): number {
+    return this.running ? Math.min(1, Math.max(0, this.accumulator / this.params.dt)) : 1;
+  }
+
+  /** Duplicates a body with a small positional offset; the copy is added to the initial configuration. */
+  duplicateBody(id: string, newId: string, offset: Vec3): CelestialBody | undefined {
+    const src = this.getBody(id);
+    if (!src) return undefined;
+    const def = src.toDefinition();
+    def.id = newId;
+    def.name = `${src.name} (copy)`.slice(0, 64);
+    def.position = { x: def.position.x + offset.x, y: def.position.y + offset.y, z: def.position.z + offset.z };
+    return this.addBody(def);
+  }
+
+  /** Total radius-based extent of the system, for camera framing. */
+  boundingRadius(center: Vec3): number {
+    let r = 0;
+    for (const b of this.bodies) {
+      const dx = b.position.x - center.x;
+      const dy = b.position.y - center.y;
+      const dz = b.position.z - center.z;
+      r = Math.max(r, Math.sqrt(dx * dx + dy * dy + dz * dz) + radiusFromVolume(b.volume));
+    }
+    return r;
+  }
+}

@@ -1,0 +1,288 @@
+import { BODY_TYPES, BODY_TYPE_LABELS, densityOf, radiusFromVolume, type BodyType, type CelestialBody } from '../objects/CelestialBody';
+import type { BodyPatch } from '../physics/Simulation';
+import { clear, h, icon, setText } from './dom';
+import { numberField, readRow, vecField } from './fields';
+import { formatNumber } from './format';
+
+export interface PropertiesCallbacks {
+  /** Applies an edit; returns an error message or null. */
+  apply(id: string, patch: BodyPatch, opts: { resetTrail: boolean; updateInitial: boolean }): string | null;
+  beginEdit(id: string): void;
+  focus(id: string): void;
+  toggleFollow(id: string): void;
+  duplicate(id: string): void;
+  remove(id: string): void;
+  toggleTrail(id: string): void;
+  clearTrail(id: string): void;
+  close(): void;
+}
+
+export interface PropertiesContext {
+  following: boolean;
+  isInitial: boolean;
+  time: number;
+  trailPoints: number;
+}
+
+type Rows = Record<string, { el: HTMLElement; value: HTMLElement }>;
+
+/** Right sidebar: live properties of the selected body and the editing form. */
+export class PropertiesPanel {
+  private body: CelestialBody | null = null;
+  private editing = false;
+  private rows: Rows = {};
+  private header: HTMLElement;
+  private content: HTMLElement;
+  private followBtn: HTMLButtonElement | null = null;
+  private trailBtn: HTMLButtonElement | null = null;
+
+  constructor(private root: HTMLElement, private cb: PropertiesCallbacks) {
+    this.header = h('div', { class: 'props-header' });
+    this.content = h('div', { class: 'props-content' });
+    root.append(this.header, this.content);
+    this.renderEmpty();
+  }
+
+  get isEditing(): boolean {
+    return this.editing;
+  }
+
+  /** Leaves edit mode without applying changes. */
+  cancelEdit(): void {
+    if (!this.editing || !this.body) return;
+    const b = this.body;
+    this.editing = false;
+    this.body = null;
+    this.show(b, this.ctx);
+  }
+
+  get selectedId(): string | null {
+    return this.body?.id ?? null;
+  }
+
+  private renderEmpty(): void {
+    clear(this.header);
+    clear(this.content);
+    this.header.append(h('h3', { class: 'panel-title' }, 'Properties'));
+    this.content.append(h('p', { class: 'empty-hint' }, 'Select a body (click it in the viewport or in the list) to see and edit its properties.'));
+  }
+
+  show(body: CelestialBody | null, ctx: PropertiesContext): void {
+    if (body === this.body) {
+      if (!this.editing) this.updateLive(ctx);
+      return;
+    }
+    this.body = body;
+    this.editing = false;
+    this.root.classList.toggle('has-selection', !!body);
+    if (!body) return this.renderEmpty();
+    this.renderView(ctx);
+  }
+
+  private actionBar(b: CelestialBody, ctx: PropertiesContext): HTMLElement {
+    const btn = (ic: Parameters<typeof icon>[0], label: string, on: () => void, cls = '') =>
+      h('button', { class: `btn btn-small ${cls}`, type: 'button', title: label, onclick: on }, icon(ic), h('span', {}, label));
+    this.followBtn = btn('follow', 'Follow', () => this.cb.toggleFollow(b.id), ctx.following ? 'active' : '');
+    this.trailBtn = btn(b.trailVisible ? 'eye' : 'eyeOff', 'Trail', () => this.cb.toggleTrail(b.id), b.trailVisible ? 'active' : '');
+    return h(
+      'div',
+      { class: 'action-bar' },
+      btn('focus', 'Focus', () => this.cb.focus(b.id)),
+      this.followBtn,
+      btn('edit', 'Edit', () => {
+        this.cb.beginEdit(b.id);
+        this.renderEdit();
+      }),
+      btn('copy', 'Duplicate', () => this.cb.duplicate(b.id)),
+      this.trailBtn,
+      btn('trash', 'Delete', () => this.cb.remove(b.id), 'btn-danger-ghost'),
+    );
+  }
+
+  private renderHeader(b: CelestialBody): void {
+    clear(this.header);
+    const sw = h('span', { class: 'color-dot large' });
+    sw.style.background = b.color;
+    this.header.append(
+      sw,
+      h('div', { class: 'props-title' }, h('h3', { class: 'panel-title' }, b.name), h('span', { class: 'body-type' }, BODY_TYPE_LABELS[b.type])),
+      h('button', { class: 'icon-btn', type: 'button', title: 'Deselect', 'aria-label': 'Deselect', onclick: () => this.cb.close() }, icon('close')),
+    );
+  }
+
+  private renderView(ctx: PropertiesContext): void {
+    const b = this.body!;
+    this.renderHeader(b);
+    clear(this.content);
+    this.rows = {};
+    const section = (title: string, keys: [string, string][]) => {
+      const s = h('section', { class: 'props-section' }, h('h4', {}, title));
+      for (const [key, label] of keys) {
+        const r = readRow(label);
+        this.rows[key] = r;
+        s.append(r.el);
+      }
+      return s;
+    };
+    const trailRow = h(
+      'div',
+      { class: 'read-row' },
+      h('span', { class: 'rl' }, 'Trajectory'),
+      h('button', { class: 'btn btn-small', type: 'button', onclick: () => this.cb.clearTrail(b.id) }, 'Clear history'),
+    );
+    this.content.append(
+      this.actionBar(b, ctx),
+      section('Physical', [
+        ['mass', 'Mass'],
+        ['volume', 'Volume'],
+        ['density', 'Density'],
+        ['radius', 'Radius'],
+      ]),
+      section('Position (m)', [
+        ['px', 'X'],
+        ['py', 'Y'],
+        ['pz', 'Z'],
+      ]),
+      section('Velocity (m/s)', [
+        ['vx', 'X'],
+        ['vy', 'Y'],
+        ['vz', 'Z'],
+        ['speed', 'Speed |v|'],
+      ]),
+      section('Acceleration (m/s²)', [
+        ['ax', 'X'],
+        ['ay', 'Y'],
+        ['az', 'Z'],
+        ['amag', '|a|'],
+      ]),
+      section('Dynamics', [
+        ['ke', 'Kinetic energy'],
+        ['force', 'Gravitational force |F|'],
+        ['fvec', 'F (x, y, z)'],
+      ]),
+      section('Initial conditions', [
+        ['ip', 'Position'],
+        ['iv', 'Velocity'],
+      ]),
+      h('section', { class: 'props-section' }, trailRow),
+    );
+    this.updateLive(ctx);
+  }
+
+  updateLive(ctx: PropertiesContext): void {
+    const b = this.body;
+    if (!b || this.editing) return;
+    const r = this.rows;
+    const t = (k: string, s: string) => r[k] && setText(r[k].value, s);
+    t('mass', `${formatNumber(b.mass, 5)} kg`);
+    t('volume', `${formatNumber(b.volume, 5)} m³`);
+    t('density', `${formatNumber(b.density, 5)} kg/m³`);
+    t('radius', `${formatNumber(b.radius, 5)} m`);
+    t('px', formatNumber(b.position.x, 7));
+    t('py', formatNumber(b.position.y, 7));
+    t('pz', formatNumber(b.position.z, 7));
+    t('vx', formatNumber(b.velocity.x, 6));
+    t('vy', formatNumber(b.velocity.y, 6));
+    t('vz', formatNumber(b.velocity.z, 6));
+    t('speed', `${formatNumber(b.speed, 6)} m/s`);
+    t('ax', formatNumber(b.acceleration.x, 5));
+    t('ay', formatNumber(b.acceleration.y, 5));
+    t('az', formatNumber(b.acceleration.z, 5));
+    const a = Math.hypot(b.acceleration.x, b.acceleration.y, b.acceleration.z);
+    t('amag', `${formatNumber(a, 5)} m/s²`);
+    t('ke', `${formatNumber(b.kineticEnergy, 5)} J`);
+    t('force', `${formatNumber(a * b.mass, 5)} N`);
+    const f = b.force;
+    t('fvec', `${formatNumber(f.x, 3)}, ${formatNumber(f.y, 3)}, ${formatNumber(f.z, 3)} N`);
+    const ip = b.initialPosition;
+    const iv = b.initialVelocity;
+    t('ip', ctx.isInitial ? `${formatNumber(ip.x, 4)}, ${formatNumber(ip.y, 4)}, ${formatNumber(ip.z, 4)} m` : 'formed by merge');
+    t('iv', ctx.isInitial ? `${formatNumber(iv.x, 4)}, ${formatNumber(iv.y, 4)}, ${formatNumber(iv.z, 4)} m/s` : '—');
+    this.followBtn?.classList.toggle('active', ctx.following);
+    this.trailBtn?.classList.toggle('active', b.trailVisible);
+    this.ctx = ctx;
+  }
+
+  private ctx: PropertiesContext = { following: false, isInitial: true, time: 0, trailPoints: 0 };
+
+  /** Editing form. The simulation is paused (by beginEdit) before this is shown. */
+  private renderEdit(): void {
+    const b = this.body;
+    if (!b) return;
+    this.editing = true;
+    clear(this.content);
+    const name = h('input', { class: 'input', type: 'text', maxlength: '64', value: b.name, 'aria-label': 'Name' });
+    const type = h('select', { class: 'input', 'aria-label': 'Type' });
+    for (const t of BODY_TYPES) type.append(h('option', { value: t }, BODY_TYPE_LABELS[t]));
+    type.value = b.type;
+    const color = h('input', { class: 'input color', type: 'color', value: b.color, 'aria-label': 'Colour' });
+    const mass = numberField('Mass', 'kg', b.mass, { positive: true });
+    const volume = numberField('Volume', 'm³', b.volume, { positive: true });
+    const derived = h('div', { class: 'derived mono' });
+    const updDerived = () => {
+      const m = mass.value();
+      const v = volume.value();
+      derived.textContent = m > 0 && v > 0 ? `Density ${formatNumber(densityOf(m, v), 5)} kg/m³ · Radius ${formatNumber(radiusFromVolume(v), 5)} m` : 'Density — · Radius —';
+    };
+    mass.input.addEventListener('input', updDerived);
+    volume.input.addEventListener('input', updDerived);
+    updDerived();
+    const pos = vecField('Position', 'm', b.position);
+    const vel = vecField('Velocity', 'm/s', b.velocity);
+    const resetTrail = h('input', { type: 'checkbox', checked: true });
+    const updateInitial = h('input', { type: 'checkbox', checked: this.ctx.time === 0 && this.ctx.isInitial, disabled: !this.ctx.isInitial });
+    const error = h('div', { class: 'form-error', role: 'alert' });
+    const apply = () => {
+      const patch: BodyPatch = {};
+      const nm = name.value.trim();
+      if (!nm) return (error.textContent = 'Name is required.');
+      if (!(mass.value() > 0)) return (error.textContent = 'Mass must be a positive number.');
+      if (!(volume.value() > 0)) return (error.textContent = 'Volume must be a positive number.');
+      if (!pos.valid() || !vel.valid()) return (error.textContent = 'Position and velocity must be numbers.');
+      patch.name = nm;
+      patch.type = type.value as BodyType;
+      patch.color = color.value;
+      patch.mass = mass.value();
+      patch.volume = volume.value();
+      const p = pos.value();
+      const v = vel.value();
+      const moved = p.x !== b.position.x || p.y !== b.position.y || p.z !== b.position.z;
+      const sped = v.x !== b.velocity.x || v.y !== b.velocity.y || v.z !== b.velocity.z;
+      if (moved) patch.position = p;
+      if (sped) patch.velocity = v;
+      const err = this.cb.apply(b.id, patch, { resetTrail: resetTrail.checked && (moved || sped), updateInitial: updateInitial.checked });
+      if (err) return (error.textContent = err);
+      this.editing = false;
+      this.body = null; // force re-render
+      this.show(b, this.ctx);
+      return '';
+    };
+    const cancel = () => {
+      this.editing = false;
+      this.body = null;
+      this.show(b, this.ctx);
+    };
+    const form = h(
+      'form',
+      { class: 'edit-form', onsubmit: (e: Event) => { e.preventDefault(); apply(); } },
+      h('p', { class: 'hint' }, 'The simulation is paused while editing.'),
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Name'), name),
+      h('div', { class: 'row-2' }, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Type'), type), h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Colour'), color)),
+      h('div', { class: 'row-2' }, mass.el, volume.el),
+      derived,
+      pos.el,
+      vel.el,
+      h('label', { class: 'check' }, resetTrail, ' Reset trajectory history if position/velocity change'),
+      h(
+        'label',
+        { class: 'check' },
+        updateInitial,
+        this.ctx.isInitial ? ' Also use new position/velocity as initial conditions (RESET)' : ' (Merged body: not part of the initial configuration)',
+      ),
+      error,
+      h('div', { class: 'form-actions' }, h('button', { class: 'btn', type: 'button', onclick: cancel }, 'Cancel'), h('button', { class: 'btn btn-primary', type: 'submit' }, 'Apply changes')),
+    );
+    this.content.append(form);
+    name.focus();
+  }
+}

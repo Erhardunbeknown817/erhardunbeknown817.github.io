@@ -1,1 +1,157 @@
-# NaBrO-pixel.github.io
+# ORBIT — 3D Gravitational Universe Simulator
+
+ORBIT is a free, browser-based 3D gravitational sandbox. It opens on an empty universe.
+You can place planets, stars and moons at any XYZ coordinate, set their mass, volume and velocity,
+then press **PLAY** to watch real Newtonian N-body gravity, integrated numerically, move them
+along their 3D trajectories.
+
+**Live site:** https://nabro-pixel.github.io/ (after the first deployment, see below)
+
+It is made with TypeScript, Three.js (WebGL), Vite and Vitest. It needs no backend, no accounts and no
+paid services.
+
+---
+
+## Features
+
+**Physics** (`src/physics`, independent of Three.js)
+- Direct-summation Newtonian N-body gravity, aᵢ = G Σⱼ mⱼ(rⱼ − rᵢ) / (|rⱼ − rᵢ|² + ε²)^{3/2}, with
+  G = 6.67430 × 10⁻¹¹ m³ kg⁻¹ s⁻². Every body pulls on every other body; there is no fixed central star.
+- **Velocity Verlet** integration with a **fixed timestep and accumulator**, so results do not depend on the frame rate.
+- Configurable timestep Δt and softening length ε. Non-finite values are detected: the bad step is undone and the simulation pauses.
+- Collision modes **Pass through**, **Merge** (conserves mass, volume, momentum and centre of mass) and
+  **Bounce** (impulse with configurable restitution). Collisions use the true radii, and each overlap is handled only once.
+- Statistics: total mass, kinetic/potential/mechanical energy, linear and angular momentum, centre of mass, and drift since the last change.
+
+**Bodies**
+- **+ CREATE BODY** panel with name, type (Planet/Star/Moon/Custom), colour, X/Y/Z position (m), mass (kg),
+  volume (m³) and initial velocity (m/s). Density = m/V and radius = (3V/4π)^{1/3} update live.
+  Inputs accept scientific notation (`5.972e24`, `1.5×10^11`) and are validated.
+- **Interactive placement**: choose the XY, XZ or YZ plane (at any offset), click in the viewport, see a
+  preview with coordinates and guide lines, adjust the numbers, then confirm.
+- Orbit helper: computes the circular-orbit velocity around any existing body.
+- Select, rename, recolour, edit mass/volume/position/velocity (the simulation pauses for edits; resetting the
+  trajectory and updating the initial conditions are both optional), duplicate, delete, focus and follow.
+- Initial position and velocity are stored separately from the current state. **RESET** restores the original configuration, including bodies that merged.
+
+**Visualisation**
+- Empty dark universe on start, with an adaptive power-of-ten grid on the XY plane, X/Y/Z axes and a
+  corner orientation gizmo. The grid and axes can be toggled separately.
+- OrbitControls camera with full rotation, pan and zoom on mouse and touch. Double-click or double-tap a body
+  to focus on it and follow it. Reset, Top, Front and Side views, plus a perspective/orthographic toggle.
+- Per-body 3D trajectories in ring buffers. You can hide them per body, clear them, and set the maximum length.
+- Velocity, acceleration and gravitational-force arrows. Directions are the true directions and lengths are
+  proportional to the magnitudes; the display scale is shown in a legend. Object labels can be toggled.
+- A logarithmic depth buffer and origin-relative trajectory buffers keep rendering correct from metres up to
+  astronomical distances. Tiny bodies are drawn at a minimum on-screen size (display only).
+
+**Saving**
+- Autosave to `localStorage`, with a recovery offer on the next visit. Named saves in the browser. JSON export and import
+  with strict validation: imported files are only parsed as data, never executed.
+- Examples: Sun–Earth–Moon, inner solar system, binary star with planet, figure-eight three-body orbit,
+  inclined orbits, and a 100-body disc.
+
+**Interface**
+- Top bar (File / View / Settings / Help), a collapsible bodies list with search, a properties panel, a statistics
+  panel, and a bottom toolbar with PLAY / PAUSE / STEP / RESET / CLEAR, speed (0.1×–10× or custom), elapsed time, Δt and body count.
+- Responsive layout for phones, tablets and Chromebooks, with a reduced-quality option for weaker devices.
+- Keyboard: `Space` play/pause, `.` step, `R` reset, `N` new body, `F` focus, `Delete` delete, `Esc` cancel.
+
+## Running locally
+
+Requires Node.js 20.19+ (22 recommended).
+
+```bash
+npm install
+```
+
+```bash
+npm run dev
+```
+
+Open the URL Vite prints (normally http://localhost:5173/).
+
+```bash
+npm run build      # type-check + production build into dist/
+```
+
+```bash
+npm run preview    # serve the production build locally
+```
+
+```bash
+npm run test       # Vitest physics/unit tests
+```
+
+## Tests
+
+`npm run test` runs the automated tests in `tests/`:
+
+| File | Covers |
+|---|---|
+| `GravityEngine.test.ts` | G, a = Gm/r², 3D components, Newton's third law, softening, coincident bodies |
+| `Integrator.test.ts` | Verlet stages, two-body attraction (TEST 3), circular (TEST 4), elliptical (TEST 5) and inclined (TEST 6) orbits, three-body (TEST 7), conservation (TEST 11), time reversibility, frame-rate independence, STEP, pause/resume (TEST 8), reset (TEST 9), instability handling |
+| `CollisionSystem.test.ts` | Pass-through, merge, bounce, restitution, no repeated processing, in-simulation merge and bounce (TEST 13) |
+| `Statistics.test.ts` | Energies, momentum, angular momentum, centre of mass, softened potential |
+| `BodyFactory.test.ts` | Scientific-notation parsing, density/radius, body at (1e8, 0, 0) (TEST 2), validation |
+| `SaveManager.test.ts` | Save/load round trip of all properties and settings (TEST 10), localStorage slots, rejecting malformed or malicious files |
+
+Manual checks in the browser:
+1. **Empty universe**: open the site. No bodies are shown, only the grid, axes and gizmo.
+2. **Body creation**: CREATE BODY with X = `100000000`. The properties panel shows position 1 × 10⁸, 0, 0.
+3. **Orbits**: File → Examples → *Sun, Earth and Moon* or *Inclined orbits*, then PLAY. Use Side view to see orbits leave the XY plane.
+4. **Conservation**: View → Statistics panel. ΔE/|E₀| and |Δp|/Σm|v| stay tiny while running.
+5. **Collisions**: Settings → Collision mode, then send two bodies at each other.
+6. **Mobile**: open the site on Android Chrome. Drag with one finger to rotate, pinch or two-finger drag to zoom and pan, double-tap a body to focus.
+
+## Deploying to GitHub Pages
+
+The workflow `.github/workflows/deploy.yml` runs on every push to `main` (and can be started manually). It installs
+dependencies with `npm ci`, runs the tests, builds the production app and deploys `dist/` to GitHub Pages.
+
+Turn it on once:
+1. On GitHub, open the repository → **Settings** → **Pages**.
+2. Under **Build and deployment → Source**, choose **GitHub Actions**.
+3. Push or merge to `main` (or run the workflow from the **Actions** tab).
+4. When the *Deploy ORBIT to GitHub Pages* run finishes, the site is live at the URL it shows.
+
+The Vite base path is set automatically. A repository named `<user>.github.io` (like this one) is served from
+`/`, so the site is at **https://nabro-pixel.github.io/**. Any other repository name is served from
+`/<repository>/`, e.g. `https://<user>.github.io/<repository>/`. To build for a subpath by hand:
+`BASE_PATH=/my-repo/ npm run build`.
+
+## Project structure
+
+```
+src/
+  main.ts                 entry point (WebGL check, starts App)
+  App.ts                  wires simulation, rendering, UI and storage; frame loop
+  settings.ts             settings model and defaults
+  physics/                GravityEngine, Integrator (Velocity Verlet), CollisionSystem, Statistics,
+                          Simulation (fixed-timestep driver), vector, constants
+  objects/                CelestialBody (data model), BodyFactory (validation, parsing, presets)
+  rendering/              SceneManager, CameraController, BodyRenderer, TrajectoryRenderer,
+                          VectorRenderer, PlacementController, AdaptiveGrid, OrientationGizmo
+  ui/                     TopBar, Toolbar, ObjectPanel, PropertiesPanel, CreationPanel,
+                          StatisticsPanel, dialogs, Modal, fields, format, dom
+  storage/                SaveManager (localStorage + JSON, validation), serialize, examples
+  styles/main.css
+tests/                    Vitest unit tests
+.github/workflows/deploy.yml
+```
+
+## Design notes and limitations
+
+- **Units and frame**: SI units throughout. Z is "up" on screen, so the XY plane is horizontal.
+- **Speed**: "1×" means a configurable amount of simulated time per real second (default 1 day/s, under Settings → Time).
+  Speed multiplies that rate. It never changes Δt, G or any physical property.
+- **CPU limit**: physics runs on the main thread inside a time budget per frame. In Node, one step of the 100-body example takes about
+  0.14 ms, so roughly 6,000 steps per second fit. If a speed asks for more steps than fit, simulated time advances slower than requested (a
+  "CPU-limited" badge appears) instead of taking larger, less accurate steps. A Web Worker was not needed for the
+  ~100-body target, so `workers/PhysicsWorker.ts` from the original plan was left out.
+- **Accuracy**: direct O(N²) summation, so it becomes slow for many hundreds of bodies (no Barnes–Hut). Velocity Verlet with a
+  fixed Δt needs Δt to be small compared with the fastest orbit. The statistics panel warns when Δt looks too large.
+- **Trajectories** are in the inertial frame (a followed body's trail is not drawn relative to it). Points are stored
+  when the direction of motion has turned by 0.5°, and at least every 100 steps.
+- **Merging** gives the new body the name and colour of the heavier body, and the trails of the original bodies are removed.
+- Bodies added at t > 0 use their state at creation as their initial condition for RESET.

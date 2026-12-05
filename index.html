@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#070b14" />
+    <meta name="description" content="ORBIT — a browser-based 3D Newtonian N-body gravitational universe simulator." />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>ORBIT — 3D Gravitational Universe Simulator</title>
+  </head>
+  <body>
+    <div id="viewport" class="viewport" aria-label="3D universe viewport"></div>
+
+    <header id="topbar" class="topbar"></header>
+
+    <aside id="left-panel" class="side-panel left" aria-label="Bodies">
+      <div id="left-content" class="side-content"></div>
+      <button id="left-collapse" class="collapse-handle" type="button" aria-label="Toggle bodies panel" title="Toggle bodies panel"></button>
+    </aside>
+
+    <aside id="right-panel" class="side-panel right" aria-label="Properties">
+      <div id="right-content" class="side-content"></div>
+      <button id="right-collapse" class="collapse-handle" type="button" aria-label="Toggle properties panel" title="Toggle properties panel"></button>
+    </aside>
+
+    <div id="camera-buttons" class="camera-buttons" role="toolbar" aria-label="Camera"></div>
+
+    <div id="hud" class="hud">
+      <div id="hud-follow" class="hud-follow" hidden><span></span><button type="button" class="hud-x" aria-label="Stop following">✕</button></div>
+      <div id="hud-legend" class="hud-legend"></div>
+      <div class="hud-row"><span id="hud-mode"></span><span id="hud-grid"></span></div>
+    </div>
+    <div id="gizmo-anchor" class="gizmo-anchor" aria-hidden="true"></div>
+
+    <div id="empty-hint" class="empty-universe">
+      <h1>Empty universe</h1>
+      <p>Create planets, stars and moons anywhere in 3D space, then press PLAY.</p>
+      <button id="empty-create" type="button" class="btn btn-primary">+ CREATE BODY</button>
+      <p class="hint">or load a ready-made system from File → Examples</p>
+    </div>
+
+    <section id="creation-panel" class="floating-panel creation-panel" aria-label="Create body"></section>
+    <section id="stats-panel" class="floating-panel stats-panel" aria-label="Statistics" hidden></section>
+
+    <footer id="toolbar" class="toolbar" aria-label="Simulation controls"></footer>
+
+    <div id="webgl-error" class="webgl-error" hidden>
+      <h1>WebGL is not available</h1>
+      <p>ORBIT needs WebGL. Please use an up-to-date Chrome or Chromium-based browser with hardware acceleration enabled.</p>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
